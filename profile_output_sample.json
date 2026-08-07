@@ -1,0 +1,75 @@
+[
+  {
+    "_note": "Built from crawl of caple.in + Data.csv row. Every field below is grounded in extracted facts. Declared fields are null until the vendor fills them (Phase 4).",
+    "company_name": "Caple Industrial Solutions",
+    "phone": "095994 87490",
+    "alt_phone": "+91 70454 59931",
+    "email": "web@caple.in",
+    "website": "https://www.caple.in/",
+    "pincode": "110034",
+    "city": "New Delhi",
+    "state": "Delhi",
+
+    "category_classified": "Woodworking Machinery Supplier",
+    "products": ["Sliding Table Panel Saws", "Edge Banding Machines", "CNC Routers", "Wide Belt Sanders", "Cold & Hot Press Machines", "Glue Spreading Machines", "CNC Beam Saw", "Bandsaws"],
+    "brands": ["SCM", "Festool", "Nanxing", "Lamello", "Vitap", "Orma"],
+    "keywords": ["panel saw", "edge banders", "edge banding machine", "cold press", "SCM woodworking machines", "CNC router", "woodworking machinery"],
+
+    "seo_title": "Woodworking Machinery Supplier in New Delhi | Caple Industrial Solutions",
+    "seo_slug": "woodworking-machinery-supplier-new-delhi-caple-industrial-solutions",
+    "meta_description": "Caple Industrial Solutions supplies, installs and services woodworking machinery across India — panel saws, edge banders, CNC routers and sanders, with training and spares. Since 1974.",
+
+    "description": "Caple Industrial Solutions is a New Delhi-based supplier of woodworking machinery serving furniture and panel-processing factories across India. In operation since 1974, the company offers sliding table panel saws, edge banding machines, CNC routers, wide belt sanders, and cold and hot press systems, representing brands including SCM, Festool, Nanxing, Lamello and Vitap. Beyond equipment supply, Caple provides installation, operator training, servicing and spare parts, positioning itself as a long-term machinery partner for modular furniture manufacturers.",
+
+    "faqs": [
+      {"q": "What products does Caple Industrial Solutions offer?", "a": "Woodworking machinery including panel saws, edge banders, CNC routers, sanders, and gluing and pressing machines."},
+      {"q": "Which brands does Caple supply?", "a": "SCM, Festool, Nanxing, Lamello, Vitap and Orma, among others."},
+      {"q": "How long has Caple been in business?", "a": "The company has supplied and serviced woodworking machinery since 1974."},
+      {"q": "Does Caple provide installation and service?", "a": "Yes — installation, operator training, servicing and spare parts are offered alongside machine supply."}
+    ],
+
+    "declared_pending_vendor": {
+      "moq": null,
+      "grade": null,
+      "delivery_lead_days": null,
+      "certifications": null,
+      "gstin": null
+    }
+  },
+  {
+    "_note": "Built from crawl of siyaindustries.com. Site has NO meta tags — description/keywords derived from page headings + body text. Proves the meta-less fallback.",
+    "company_name": "SIYA INDUSTRIES",
+    "phone": "080 4896 3670",
+    "alt_phone": "9871275162",
+    "email": "sunita@siyaindustries.com",
+    "website": "https://www.siyaindustries.com/",
+    "pincode": "110006",
+    "city": "New Delhi",
+    "state": "Delhi",
+
+    "category_classified": "Industrial Safety Equipment Supplier",
+    "products": ["Hand Gloves", "Safety Masks", "Coveralls & Body Protection", "Work Wear", "Fire Protection Apparel", "Disposable Chemical Clothing", "Safety Shoes", "Eye & Ear Protection", "Rain Wear"],
+    "brands": [],
+    "keywords": ["industrial safety equipment", "hand gloves", "safety masks", "coveralls", "fire protection apparel", "safety shoes", "disposable products"],
+
+    "seo_title": "Industrial Safety Equipment Supplier in New Delhi | SIYA INDUSTRIES",
+    "seo_slug": "industrial-safety-equipment-supplier-new-delhi-siya-industries",
+    "meta_description": "SIYA INDUSTRIES supplies industrial safety equipment in New Delhi — hand gloves, safety masks, coveralls, work wear, fire protection apparel and safety shoes.",
+
+    "description": "SIYA INDUSTRIES is a New Delhi-based supplier of industrial safety equipment and personal protective products. The company's range covers hand gloves, safety masks, coveralls and body protection, work wear, fire protection apparel and accessories, disposable chemical clothing, safety shoes, and eye and ear protection. Based in Chandni Chowk, SIYA serves industrial buyers across a range of sectors requiring workplace safety and disposable protective products.",
+
+    "faqs": [
+      {"q": "What does SIYA INDUSTRIES supply?", "a": "Industrial safety equipment including hand gloves, safety masks, coveralls, work wear, fire protection apparel and safety shoes."},
+      {"q": "Does SIYA offer disposable protective products?", "a": "Yes — disposable chemical clothing and other disposable safety products are part of its range."},
+      {"q": "Where is SIYA INDUSTRIES located?", "a": "Chandni Chowk, New Delhi (110006)."}
+    ],
+
+    "declared_pending_vendor": {
+      "moq": null,
+      "grade": null,
+      "delivery_lead_days": null,
+      "certifications": null,
+      "gstin": null
+    }
+  }
+]
