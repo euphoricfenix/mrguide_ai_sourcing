@@ -1,37 +1,45 @@
-"""SQL-backed search: SQLite FTS5 + GROUP BY faceting.
+"""SQL-backed search: SQLite FTS5 + GROUP BY faceting + scoring.
 
-The production-shaped version of facets.py. Instead of scanning all rows in memory with
-substring matching, this uses a real full-text index (proper tokenization + bm25 relevance
-ranking) and computes facet counts with GROUP BY. Ports 1:1 to MySQL FULLTEXT + GROUP BY
-in the Laravel app. Stdlib only (sqlite3).
+Mirrors the production Laravel search (HomeSearchResult, see laravel/): two search types
+('products_services' and 'company'), a selected city, and a GPS radius (200 km for
+products/services, 50 km for companies). Production uses city and GPS as hard filters. Here
+they are scored: vendors outside the city or radius stay on the list, ranked lower, with the
+gap explained. laravel/app/Support/VendorMatch.php ports score/location/rank 1:1. Stdlib only (sqlite3).
 
-  python3 search_db.py            # interactive search
+  python3 search_db.py            # interactive search ('company: <name>' for company search)
   python3 search_db.py "machine"  # one-shot
   python3 search_db.py test
 """
 import csv
+import math
+import re
 import sqlite3
 import sys
 
 from facets import role_of, area_of, subtype_tokens, enrichment  # one source of truth for fields
 
+NCR = {"Faridabad", "Gurugram", "Noida"}  # everything else in Data.csv is Delhi
+
 
 def build(path="Data.csv"):
     products, extra = enrichment()
     con = sqlite3.connect(":memory:")
+    con.row_factory = sqlite3.Row
     con.executescript("""
-        CREATE TABLE companies(id INTEGER PRIMARY KEY, name TEXT, role TEXT, area TEXT, products TEXT);
-        CREATE VIRTUAL TABLE fts USING fts5(blob);   -- tokenized full-text index
-        CREATE TABLE tok(cid INTEGER, token TEXT);   -- product sub-type tokens (multi-valued facet)
+        CREATE TABLE companies(id INTEGER PRIMARY KEY, name TEXT, category TEXT, role TEXT,
+                               area TEXT, city TEXT, products TEXT);
+        CREATE VIRTUAL TABLE fts USING fts5(name, blob);  -- tokenized full-text index
+        CREATE TABLE tok(cid INTEGER, token TEXT);        -- product sub-type tokens (multi-valued facet)
     """)
     for i, r in enumerate(csv.DictReader(open(path)), 1):
         name = r["Name"]
         prods = products.get(name, [])
-        blob = " ".join([name, r["Category"]] + prods + extra.get(name, []))
-        con.execute("INSERT INTO companies VALUES (?,?,?,?,?)",
-                    (i, name, role_of(r["Category"]) if r["Category"] else "Other",
-                     area_of(r["Address"]), ", ".join(prods)))
-        con.execute("INSERT INTO fts(rowid, blob) VALUES (?,?)", (i, blob))
+        area = area_of(r["Address"])
+        con.execute("INSERT INTO companies VALUES (?,?,?,?,?,?,?)",
+                    (i, name, r["Category"], role_of(r["Category"]) if r["Category"] else "Other",
+                     area, area if area in NCR else "Delhi", ", ".join(prods)))
+        con.execute("INSERT INTO fts(rowid, name, blob) VALUES (?,?,?)",
+                    (i, name, " ".join([r["Category"]] + prods + extra.get(name, []))))
         con.executemany("INSERT INTO tok VALUES (?,?)", [(i, t) for t in subtype_tokens(prods)])
     con.commit()
     return con
@@ -43,16 +51,21 @@ def fts_query(q):
     return " ".join(f"{t}*" for t in terms)
 
 
-def search(con, q, limit=50):
+def search(con, q, search_type="products_services", limit=50):
+    """products_services: match everything we know about the vendor (products, keywords,
+    category). company: match the company name only, and only vendors that have a category
+    (production: sub_cat_child_id is set). Neither filters by location; that is scored."""
     match = fts_query(q)
     if not match:
         return []
-    return con.execute(
-        """SELECT c.id, c.name, c.role, c.area, c.products
-             FROM fts JOIN companies c ON c.id = fts.rowid
-            WHERE fts MATCH ? ORDER BY bm25(fts) LIMIT ?""",   # bm25: lower = more relevant
-        (match, limit),
+    company = search_type == "company"
+    rows = con.execute(
+        f"""SELECT c.* FROM fts JOIN companies c ON c.id = fts.rowid
+             WHERE fts MATCH ? {"AND c.category != ''" if company else ""}
+             ORDER BY bm25(fts) LIMIT ?""",   # bm25: lower = more relevant
+        (f"name : ({match})" if company else match, limit),
     ).fetchall()
+    return [dict(r) for r in rows]
 
 
 def facet_role(con, ids):
@@ -93,46 +106,79 @@ def facet_subtype(con, ids):
 # Scoring weights (PDF Step 5, restricted to what we can compute today). The rest —
 # MOQ, grade, delivery-time, trust, response — score 0 until vendors declare them.
 WEIGHTS = {"product": 40, "type": 10, "role": 10, "location": 10}
-NCR = {"Faridabad", "Gurugram", "Noida"}
+UNKNOWN = "⚠ location not listed"
+RADIUS_KM = {"products_services": 200, "company": 50}  # production's GPS radius per search type
+CITY_ALIASES = {"new delhi": "delhi", "gautam buddha nagar": "noida", "gurgaon": "gurugram"}  # production vendors.city is free text
 
 
-def buyer_region(loc):
-    s = loc.lower()
-    for city in ("gurgaon", "gurugram", "noida", "faridabad"):
-        if city in s:
-            return "Gurugram" if city.startswith("gur") else city.title()
-    return "Delhi"  # default, incl. Delhi 110xxx pincodes / hub names
+def same_city(a, b):
+    """Either city name contains the other as whole words, ignoring case and aliases:
+    'New Delhi' ~ 'Bawana, Delhi', but 'Rewa' is not 'Rewari'."""
+    a, b = (a or "").strip().lower(), (b or "").strip().lower()
+    for k, v in CITY_ALIASES.items():
+        a, b = a.replace(k, v), b.replace(k, v)
+    within = lambda x, y: re.search(rf"\b{re.escape(y)}\b", x) is not None
+    return bool(a and b) and (within(a, b) or within(b, a))
 
 
-def vendor_region(area):
-    return area if area in NCR else "Delhi"
+def km(a, b):
+    """Great-circle distance, same formula as the production GPS filter (6371 * ACOS(...))."""
+    (la1, lo1), (la2, lo2) = [(math.radians(x), math.radians(y)) for x, y in (a, b)]
+    c = math.cos(la1) * math.cos(la2) * math.cos(lo2 - lo1) + math.sin(la1) * math.sin(la2)
+    return 6371 * math.acos(max(-1.0, min(1.0, c)))
 
 
-def location_score(buyer_loc, vendor_area):
-    """Full points for the same city; half for a different Delhi-NCR city — the near miss
-    stays on the list as a suggestion ('in Faridabad, not Delhi') instead of being dropped."""
-    same = buyer_region(buyer_loc) == vendor_region(vendor_area)
-    return WEIGHTS["location"] if same else WEIGHTS["location"] // 2
+def location(req, v):
+    """Production drops vendors outside the selected city or GPS radius. Here they are scored:
+    in the city or radius = full, a near miss = half, far = 0, and all of them stay listed."""
+    full, radius = WEIGHTS["location"], RADIUS_KM[req.get("search_type", "products_services")]
+    city, gps = req.get("city"), req.get("gps")
+    lat, lon = v.get("lat"), v.get("lon")   # prototype rows have none; production rows may be null/''
+    d = km(gps, (float(lat), float(lon))) if gps and lat not in (None, "") and lon not in (None, "") else None
+    if city:
+        if same_city(v["city"], city):
+            return full, f"✓ in {v['city']}"
+        near = d is not None and d <= radius
+        return (full // 2 if near else 0), f"⚠ in {v['city'] or 'unknown city'}, not {city}"
+    if d is None:
+        return full // 2, UNKNOWN   # production keeps these; neutral score
+    pts = full if d <= radius else full // 2 if d <= 2 * radius else 0
+    return pts, f"{'✓' if pts == full else '⚠'} {d:.0f} km away"
 
 
 def score(c, req):
-    """Points per criterion for one candidate against the buyer's stated preferences.
-    A missed preference scores 0 but the candidate is NOT dropped — it ranks lower."""
-    _, _, role, area, products = c
-    pts = {"product": WEIGHTS["product"]}                       # it matched the search
+    """(points, reason) per criterion the buyer specified (PDF Step 5 + 6). A miss scores 0
+    but the vendor is NOT dropped — it ranks lower, and the reason says why."""
+    s = {"product": (WEIGHTS["product"], f"✓ {req['product']}")}   # it matched the search
     if req.get("type"):
-        pts["type"] = WEIGHTS["type"] if req["type"] in (products or "").lower() else 0
+        hit = req["type"].lower() in (c["products"] or "").lower()
+        s["type"] = (WEIGHTS["type"], f"✓ {req['type']}") if hit else (0, f"⚠ no '{req['type']}' listed")
     if req.get("role"):
-        pts["role"] = WEIGHTS["role"] if role == req["role"] else 0
-    if req.get("delivery_location"):
-        pts["location"] = location_score(req["delivery_location"], area)
-    return pts
+        hit = req["role"].lower() in (c["role"] or "").lower()  # "Manufacturer & Supplier" has both
+        s["role"] = (WEIGHTS["role"], f"✓ {c['role']}") if hit else (0, f"⚠ {c['role']} (you wanted {req['role']})")
+    if req.get("city") or req.get("gps"):
+        s["location"] = location(req, c)
+    return s
 
 
 def rank(res, req):
-    scored = [(sum(p.values()), p, c) for c, p in ((c, score(c, req)) for c in res)]
-    scored.sort(key=lambda x: -x[0])   # closest fit first; search relevance is the tiebreak order
-    return scored
+    """[(match %, score, row)], closest fit first; bm25 order is the tiebreak (stable sort).
+    Match % is against the criteria the buyer actually gave, so it stays honest while
+    MOQ/grade/trust are unscored."""
+    out = []
+    for c in res:
+        s = score(c, req)
+        pct = round(100 * sum(p for p, _ in s.values()) / sum(WEIGHTS[k] for k in s))
+        out.append((pct, s, c))
+    out.sort(key=lambda x: -x[0])
+    return out
+
+
+def outside(ranked):
+    """Matches outside the buyer's area, the ones production would have hidden. Unknown
+    locations don't count."""
+    return sum("location" in s and s["location"][0] < WEIGHTS["location"] and s["location"][1] != UNKNOWN
+               for _, s, _ in ranked)
 
 
 def run(query):
@@ -140,7 +186,7 @@ def run(query):
     res = search(con, query)
     print(f'search "{query}"  ->  {len(res)} matches (ranked by relevance)\n')
     if len(res) > 3:
-        fac = facet_role(con, [r[0] for r in res])
+        fac = facet_role(con, [r["id"] for r in res])
         if len(fac) >= 2:
             print("  Q: Are you looking for a manufacturer or a supplier?")
             print("     " + "   ·   ".join(f"{role} ({c})" for role, c in fac))
@@ -150,10 +196,10 @@ def run(query):
 
 
 def show_matches(res, limit=8):
-    for _, name, role, area, prods in res[:limit]:
-        print(f"   - {name[:46]:46} [{role} · {area}]")
-        if prods:
-            print(f"       products: {prods[:90]}{'…' if len(prods) > 90 else ''}")
+    for c in res[:limit]:
+        print(f"   - {c['name'][:46]:46} [{c['role']} · {c['area']}]")
+        if c["products"]:
+            print(f"       products: {c['products'][:90]}{'…' if len(c['products']) > 90 else ''}")
 
 
 def ask_choice(prompt, opts):
@@ -166,10 +212,17 @@ def ask_choice(prompt, opts):
     return opts[int(ans) - 1][0] if ans.isdigit() and 1 <= int(ans) <= len(opts) else None
 
 
+def ask_location(req):
+    """Production reads the session's selected city (or GPS, covered by test()). Ask the city."""
+    loc = input("\nDelivery location? (city) ").strip()
+    if loc:
+        req["city"] = loc
+
+
 def ask_preferences(con, res, req):
     """Ask the full path — but to capture PREFERENCES, not to filter. Nothing is dropped;
     the answers feed the score so we can still suggest the closest vendors."""
-    ids = [r[0] for r in res]
+    ids = [r["id"] for r in res]
     role = ask_choice("\nDo you prefer a manufacturer or a supplier?", role_menu(con, ids))
     if role:
         req["role"] = role
@@ -178,58 +231,45 @@ def ask_preferences(con, res, req):
         kind = ask_choice("\nAny specific type?", sub)
         if kind:
             req["type"] = kind
-    loc = input("\nDelivery location? (city / pincode) ").strip()
-    if loc:
-        req["delivery_location"] = loc
-    qty = input("How much do you need? (e.g. 500 kg, 100 pcs) ").strip()
-    if qty:
-        req["quantity"] = qty
-    when = ask_choice("When do you need delivery?",
-                      [("Immediately", None), ("Within 7 days", None),
-                       ("Within 15 days", None), ("Within 30 days", None)])
-    if when:
-        req["delivery_by"] = when
-
-
-def explain(pts, req, role, area):
-    """One ✓/⚠ line per criterion — why this vendor ranked here (PDF Step 6)."""
-    bits = [f"✓ {req['product']}"]
-    if "role" in pts:
-        bits.append(f"✓ {role}" if pts["role"] else f"⚠ {role} (you wanted {req['role']})")
-    if "type" in pts:
-        bits.append(f"✓ {req['type']}" if pts["type"] else f"⚠ no '{req['type']}' listed")
-    if "location" in pts:
-        full = pts["location"] == WEIGHTS["location"]
-        bits.append(f"✓ {area}" if full else f"⚠ {area} — near, not {buyer_region(req['delivery_location'])}")
-    return "   ".join(bits)
+    ask_location(req)
 
 
 def show_ranked(ranked, req, limit=6):
-    cap = {k: req[k] for k in ("quantity", "delivery_by") if k in req}  # captured, not yet scored
-    print(f"\n  closest matches" + (f" (also noted: {cap})" if cap else "") + ":")
-    for total, pts, c in ranked[:limit]:
-        _, name, role, area, products = c
-        print(f"\n   {name[:46]:46} [score {total}]")
-        print(f"      {explain(pts, req, role, area)}")
-        if products:
-            print(f"      products: {products[:80]}{'…' if len(products) > 80 else ''}")
+    """AI Match Report (matching docks): headline, closest vendors with why, and how many
+    of them are outside the buyer's city — the ones production would have hidden."""
+    n = len(ranked)
+    print(f"\n  {n} supplier{'s' * (n != 1)}, best match {ranked[0][0]}%")
+    away = outside(ranked)
+    if away:
+        print(f"  outside your area: {away}, kept as suggestions")
+    for pct, s, c in ranked[:limit]:
+        print(f"\n   {c['name'][:46]:46} [{pct}% match]")
+        print("      " + "   ".join(reason for _, reason in s.values()))
+        if c["products"]:
+            print(f"      products: {c['products'][:80]}{'…' if len(c['products']) > 80 else ''}")
 
 
 def interactive():
     con = build()
-    print("MR Guide search — type a product; blank to quit. e.g. machine, gloves, valves")
+    print("MR Guide search — type a product, or 'company: <name>'; blank to quit.")
     while True:
         try:
             q = input("\nSearch: ").strip()
             if not q:
                 break
-            res = search(con, q)
+            stype = "products_services"
+            if q.lower().startswith("company:"):
+                stype, q = "company", q.split(":", 1)[1].strip()
+            res = search(con, q, stype)
             if not res:
                 print("  no matches — try a different term")
                 continue
             print(f"  {len(res)} candidates")
-            req = {"product": q}
-            ask_preferences(con, res, req)     # capture preferences — NO hard filtering
+            req = {"product": q, "search_type": stype}
+            if stype == "company":
+                ask_location(req)              # looking up a name: only location matters
+            else:
+                ask_preferences(con, res, req)  # capture preferences — NO hard filtering
             show_ranked(rank(res, req), req)   # score everyone, closest first, with why
         except (EOFError, KeyboardInterrupt):
             break
@@ -246,26 +286,47 @@ def test():
     # results are relevance-ranked and de-duplicated by id
     res = search(con, "machine")
     assert len(res) > 3, res
-    assert len({r[0] for r in res}) == len(res), "duplicate ids in results"
+    assert len({r["id"] for r in res}) == len(res), "duplicate ids in results"
+    # company search matches names only, and only vendors with a category
+    comp = search(con, "raj", "company")
+    assert comp and all("raj" in c["name"].lower() and c["category"] for c in comp), comp
+    assert len(search(con, "gloves", "company")) < len(search(con, "gloves")), "company = name only"
     # SQL GROUP BY faceting: counts sum to <= result size, 'Other' excluded
-    fac = facet_role(con, [r[0] for r in res])
+    fac = facet_role(con, [r["id"] for r in res])
     assert fac and sum(c for _, c in fac) <= len(res), fac
     assert all(role != "Other" for role, _ in fac)
     # product-clarification facet: tokens that split, never one held by all candidates
-    ids = [r[0] for r in res]
+    ids = [r["id"] for r in res]
     sub = facet_subtype(con, ids)
     assert all(2 <= c < len(ids) for _, c in sub), sub
-    # scoring: exact fit outranks a mismatch, but the near miss is kept (suggested), not dropped
-    req = {"product": "machine", "role": "Manufacturer", "delivery_location": "Delhi"}
-    exact = (1, "X", "Manufacturer", "Rohini", "milling machine")
-    near = (2, "Y", "Supplier", "Faridabad", "milling machine")
-    assert sum(score(exact, req).values()) > sum(score(near, req).values())
-    assert location_score("Delhi", "Faridabad") > 0, "near location must stay suggestable"
-    assert location_score("Delhi", "Rohini") == WEIGHTS["location"], "same region = full"
+    # distance: same formula as production; Delhi -> Noida is ~25 km
+    assert 20 < km((28.65, 77.17), (28.54, 77.39)) < 30
+    # location is scored, never filtered
+    delhi = {"city": "Delhi", "lat": 28.65, "lon": 77.17}
+    noida = {"city": "Noida", "lat": 28.54, "lon": 77.39}
+    far = {"city": "Mumbai", "lat": 19.07, "lon": 72.88}
+    unknown = {"city": "", "lat": None, "lon": None}
+    full = WEIGHTS["location"]
+    assert location({"city": "delhi"}, delhi)[0] == full, "city match ignores case"
+    assert same_city("New Delhi", "Delhi") and same_city("Bawana, Delhi", "delhi")
+    assert same_city("GAUTAM BUDDHA NAGAR", "Noida") and not same_city("", "Delhi")
+    assert same_city("SOUTH EAST DELHI", "New Delhi") and not same_city("Mumbai", "Delhi")
+    assert location({"city": "Delhi"}, noida)[0] == 0, "other city, no GPS: 0 but kept"
+    assert location({"city": "Delhi", "gps": (28.65, 77.17)}, noida)[0] == full // 2, "near miss"
+    assert location({"gps": (28.65, 77.17)}, noida)[0] == full, "inside 200 km radius"
+    assert location({"gps": (28.65, 77.17), "search_type": "company"}, noida)[0] == full, "25 < 50 km"
+    assert location({"gps": (28.65, 77.17)}, far)[0] == 0, "1100+ km: 0 points"
+    assert location({"gps": (28.65, 77.17)}, unknown)[0] == full // 2, "no coords: neutral"
+    # scoring: exact fit outranks a mismatch, the near miss is kept (suggested), not dropped
+    req = {"product": "machine", "role": "Manufacturer", "city": "Delhi"}
+    exact = {**delhi, "role": "Manufacturer", "products": "milling machine"}
+    near = {**noida, "role": "Supplier", "products": "milling machine"}
     r = rank([near, exact], req)
-    assert r[0][2] == exact and near in [x[2] for x in r], "near miss kept, ranked below exact"
+    assert r[0][2] is exact and r[0][0] == 100, r[0]
+    assert near in [x[2] for x in r] and r[1][0] < 100, "near miss kept, ranked below exact"
+    assert "not Delhi" in r[1][1]["location"][1], r[1][1]
     # role menu always offers Manufacturer + Supplier, even when results are all one role
-    menu = role_menu(con, [r[0] for r in search(con, "gloves")])
+    menu = role_menu(con, [r["id"] for r in search(con, "gloves")])
     assert {"Manufacturer", "Supplier"} <= {r for r, _ in menu}, menu
     print("ok")
 
