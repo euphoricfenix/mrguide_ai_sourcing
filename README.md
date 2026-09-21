@@ -9,6 +9,9 @@ Built as a **de-risking prototype and data-seeding tool** for the production Lar
 It's stdlib-only Python (no `pip install`), and every stage maps directly to how it would
 be rebuilt in Laravel + MySQL.
 
+> **Engineering guide:** architecture, data flow, sequence diagrams, database, scoring spec and
+> rollout are in [`docs/ENGINEERING.md`](docs/ENGINEERING.md).
+>
 > The design targets live in the repo: `B2B AI Features Guide.pdf` (matching + scoring
 > engine), `matching docks.docx` (decision-support / closest-match), `profile_info.pdf`
 > (vendor onboarding form). Sequencing rationale is in [`BUILD_PLAN.md`](BUILD_PLAN.md).
