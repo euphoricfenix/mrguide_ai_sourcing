@@ -94,7 +94,8 @@ Turns extracted facts into a profile (description, SEO, keywords, products, FAQs
 **Provider-agnostic** — pick any OpenAI-compatible endpoint via env vars. Retries on
 rate-limit (429/503). Skips thin/blocked rows so it never hallucinates from a name alone.
 
-Pick one endpoint:
+Pick one endpoint, either by copying `.env.example` to `.env` and loading it
+(`set -a; . ./.env; set +a`), or by exporting directly:
 
 ```bash
 # Groq (free tier, fast, cloud)
