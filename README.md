@@ -9,6 +9,9 @@ Built as a **de-risking prototype and data-seeding tool** for the production Lar
 It's stdlib-only Python (no `pip install`), and every stage maps directly to how it would
 be rebuilt in Laravel + MySQL.
 
+> **Engineering guide:** architecture, data flow, sequence diagrams, database, scoring spec and
+> rollout are in [`docs/ENGINEERING.md`](docs/ENGINEERING.md).
+>
 > The design targets live in the repo: `B2B AI Features Guide.pdf` (matching + scoring
 > engine), `matching docks.docx` (decision-support / closest-match), `profile_info.pdf`
 > (vendor onboarding form). Sequencing rationale is in [`BUILD_PLAN.md`](BUILD_PLAN.md).
@@ -57,9 +60,10 @@ python3 -c "import sqlite3; sqlite3.connect(':memory:').execute('CREATE VIRTUAL 
 The data is already generated, so you can search immediately:
 
 ```bash
-python3 search_db.py            # interactive search — type a product, answer the questions
+python3 search_db.py            # interactive search — a product, or "company: <name>"
 python3 search_db.py "machine"  # one-shot
 python3 search_db.py test       # self-check
+python3 -m unittest test_search # full edge-case suite
 ```
 
 Try `machine`, `gloves`, `hydraulic`, `valves`, `safety`.
@@ -93,7 +97,8 @@ Turns extracted facts into a profile (description, SEO, keywords, products, FAQs
 **Provider-agnostic** — pick any OpenAI-compatible endpoint via env vars. Retries on
 rate-limit (429/503). Skips thin/blocked rows so it never hallucinates from a name alone.
 
-Pick one endpoint:
+Pick one endpoint, either by copying `.env.example` to `.env` and loading it
+(`set -a; . ./.env; set +a`), or by exporting directly:
 
 ```bash
 # Groq (free tier, fast, cloud)
@@ -129,7 +134,7 @@ python3 search_db.py
 ```
 
 Flow per search: full-text match → ask preferences (manufacturer/supplier, product type,
-delivery location, quantity, delivery timing) → **score every candidate** → show closest
+delivery location) → **score every candidate** → show closest
 first with a ✓/⚠ reason line per criterion.
 
 ---
@@ -138,7 +143,9 @@ first with a ✓/⚠ reason line per criterion.
 
 | File | What it is |
 |---|---|
-| `search_db.py` | **Main.** SQLite FTS5 search + scoring engine + question funnel. |
+| `search_db.py` | **Main.** SQLite FTS5 search + scoring engine + question funnel. Mirrors the production search (see below). |
+| `test_search.py` | Edge-case suite for `search_db.py` + a sweep of every extracted term. |
+| `laravel/` | Drop-in port into the live Laravel search (`HomeSearchResult`). See [Laravel integration](#laravel-integration). |
 | `process_profile.py` | LLM stage: crawled facts → structured profile. Provider-agnostic. |
 | `extract_profiles.py` | Website crawler (curl + regex), fact extraction, bucketing. |
 | `facets.py` | Older in-memory search prototype. **Superseded by `search_db.py`** (kept for its question-ranking design: coverage weighting, intent priority). |
@@ -167,6 +174,43 @@ Max score today is ~70/100; the rest light up automatically as onboarding fills 
 fields. Each result carries a ✓/⚠ explanation (PDF Step 6).
 
 ---
+
+## Laravel integration
+
+The live search (`HomeSearchResult`) matches a product/service name or `meta_keyword` with one
+`LIKE '%query%'`, then **drops** every vendor outside the selected city or GPS radius (200 km
+for products/services, 50 km for companies). The AI search keeps the same inputs but
+**scores** them instead:
+
+| | Before | After |
+|---|---|---|
+| Match | whole phrase, `LIKE '%pvc film%'` | every word, any order (`pvc` AND `film`) |
+| City / GPS | hard filter, vendor hidden | scored: in city/radius = full, near miss = half, far = 0, still listed |
+| Result order | database order | closest fit first, with a % match and a ✓/⚠ reason per criterion |
+| Questions | none | delivery city (defaults to the session city), product type; re-rank, never filter |
+
+Files, placed at the same paths in the Laravel app:
+
+- `laravel/app/Support/VendorMatch.php`: scoring, a 1:1 port of `search_db.py`. Plain PHP.
+- `laravel/HomeSearchResult.php`: replaces the controller method. The view gets the same
+  variables as before (now ranked), plus `$matches`, `$refine` and `$req`.
+- `laravel/resources/views/website/partials/ai-match-report.blade.php`: best match block with the
+  questions. `@include` it in `home-search-result.blade.php`.
+- `laravel/tests/Unit/VendorMatchTest.php`: same cases as `python3 search_db.py test`.
+- `laravel/tests/Feature/HomeSearchTest.php`: the controller + partial end to end on real data
+  (read-only; run against a DB loaded with the live dump).
+
+Tests: `python3 -m unittest test_search` (47 edge cases + a sweep of every extracted term) and
+`php artisan test --filter 'VendorMatch|HomeSearch'` in the Laravel app.
+
+Checked against the live database dump (Aug 2026: 34 vendors, 45 products, 47 services):
+
+- No manufacturer/supplier field on `vendors` (`type` = Product/Service, `com_type` = legal form),
+  so Laravel skips that question until a business-type column exists (see `matchRow()`).
+- `vendors.city` is free text ("DELHI", "Bawana, Delhi", "GAUTAM BUDDHA NAGAR"). City matching
+  checks whole-word containment both ways plus a small alias list, so "New Delhi" finds 19 vendors
+  instead of 1, and "Rewa" does not match "Rewari".
+- Only 9 of 34 vendors have lat/lon, so GPS scoring mostly falls back to the city.
 
 ## Known limitations (honest state)
 
